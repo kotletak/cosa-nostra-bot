@@ -31,6 +31,7 @@ DEFAULT_MAFIE_CHANNEL_ID: Final[int] = 1564692092486164680
 DEFAULT_LEADERBOARD_CHANNEL_ID: Final[int] = 1580607374769528945
 THIRD_WARN_LIMIT: Final[int] = 3
 SETTINGS_FILE: Final[str] = "settings.json"
+STATE_FILE: Final[str] = "state.json"
 ANNOUNCEMENT_COLORS: Final[dict[str, int]] = {
     "green": 0x16A34A,
     "red": 0xDC2626,
@@ -306,6 +307,11 @@ class SettingsStore:
         data["shift_members"] = members
         self._write(data)
 
+    def set_shift_history(self, history: list[dict[str, int]]) -> None:
+        data = self._read()
+        data["shift_history"] = history
+        self._write(data)
+
     def get_shift_history(self) -> list[dict[str, int]]:
         history = self._read().get("shift_history")
         if not isinstance(history, list):
@@ -537,6 +543,25 @@ def _plural_shifts(count: int) -> str:
     if 2 <= count <= 4:
         return "směny"
     return "směn"
+
+
+LEADERBOARD_ROW_PATTERN: Final[re.Pattern[str]] = re.compile(
+    r"^\*\*\d+\.\*\*\s*(?:🟢\s*)?<@(\d+)>\s*—\s*\*\*(?:(\d+) h )?(\d+) min\*\*\s*\((\d+) smě"
+)
+LEADERBOARD_DATE_TITLE_PATTERN: Final[re.Pattern[str]] = re.compile(r"^🏆 Žebříček směn • (\d{2})\.(\d{2})\.(\d{4})$")
+LEADERBOARD_TOTAL_TITLE: Final[str] = "🏆 Žebříček směn • Celkem"
+
+
+def _parse_leaderboard_rows(embed: discord.Embed) -> dict[int, tuple[int, int]]:
+    rows: dict[int, tuple[int, int]] = {}
+    description = embed.description or ""
+    for line in description.splitlines():
+        match = LEADERBOARD_ROW_PATTERN.match(line.strip())
+        if match is None:
+            continue
+        seconds = int(match.group(2) or 0) * 3600 + int(match.group(3)) * 60
+        rows[int(match.group(1))] = (seconds, int(match.group(4)))
+    return rows
 
 
 def _prague_tz() -> timezone | ZoneInfo:
@@ -1415,6 +1440,7 @@ class CosaNostraBot(commands.Bot):
         self.shift_lock = asyncio.Lock()
         self.leaderboard_lock = asyncio.Lock()
         self.settings = SettingsStore(SETTINGS_FILE)
+        self.state = SettingsStore(STATE_FILE)
         self.join_autorole_id: int | None = self.settings.get_autorole_id()
         self.punishments = PunishmentStore(config.punishments_file)
 
@@ -1437,6 +1463,7 @@ class CosaNostraBot(commands.Bot):
         self.tree.add_command(self._create_announcement_command(), guild=guild_obj)
         self.tree.add_command(self._create_poll_command(), guild=guild_obj)
         self.tree.add_command(self._create_leaderboard_command(), guild=guild_obj)
+        self.tree.add_command(self._create_import_command(), guild=guild_obj)
         self.tree.add_command(self._create_clear_command(), guild=guild_obj)
         self.tree.add_command(self._create_welcome_command(), guild=guild_obj)
         self.tree.add_command(self._create_welcome_test_command(), guild=guild_obj)
@@ -1496,9 +1523,9 @@ class CosaNostraBot(commands.Bot):
             log.warning("Smazání příkazu se nepodařilo: %s", error)
 
     def _shift_unlock_at(self, now: int) -> int | None:
-        if self.settings.get_mafie_active():
+        if self.state.get_mafie_active():
             return None
-        off_at = self.settings.get_mafie_off_at()
+        off_at = self.state.get_mafie_off_at()
         if off_at is None:
             return None
         unlock_at = off_at + SHIFT_OFF_COOLDOWN_SECONDS
@@ -1523,7 +1550,7 @@ class CosaNostraBot(commands.Bot):
 
         user_key = str(target.id)
         async with self.shift_lock:
-            members = self.settings.get_shift_members()
+            members = self.state.get_shift_members()
             if turn_on:
                 if user_key in members:
                     return f"{target.mention} už je ve směně od <t:{members[user_key]}:T>."
@@ -1535,8 +1562,8 @@ class CosaNostraBot(commands.Bot):
                     return f"{target.mention} není ve směně."
                 started = started_at
                 ended = min(now, started_at + SHIFT_MAX_SECONDS) if auto else now
-                self.settings.add_shift_history(target.id, started, ended)
-            self.settings.set_shift_members(members)
+                self.state.add_shift_history(target.id, started, ended)
+            self.state.set_shift_members(members)
 
         if ended is None:
             log_text = f"🟢 {target.mention} zahájil směnu • <t:{started}:T>"
@@ -1568,14 +1595,14 @@ class CosaNostraBot(commands.Bot):
         now = int(datetime.now(timezone.utc).timestamp())
         ended_entries: list[tuple[int, int]] = []
         async with self.shift_lock:
-            members = self.settings.get_shift_members()
+            members = self.state.get_shift_members()
             for user_id, started in members.items():
                 ended = min(now, int(started) + SHIFT_MAX_SECONDS)
                 uid = int(user_id)
-                self.settings.add_shift_history(uid, int(started), ended)
+                self.state.add_shift_history(uid, int(started), ended)
                 ended_entries.append((uid, ended - int(started)))
             if members:
-                self.settings.set_shift_members({})
+                self.state.set_shift_members({})
 
         if ended_entries:
             log_channel = self._shift_log_channel(guild)
@@ -1603,17 +1630,17 @@ class CosaNostraBot(commands.Bot):
         if guild is None:
             return
         now = int(datetime.now(timezone.utc).timestamp())
-        for user_id, started in self.settings.get_shift_members().items():
+        for user_id, started in self.state.get_shift_members().items():
             if now - int(started) < SHIFT_MAX_SECONDS:
                 continue
             member = guild.get_member(int(user_id))
             if member is None:
                 async with self.shift_lock:
-                    members = self.settings.get_shift_members()
+                    members = self.state.get_shift_members()
                     started_at = members.pop(user_id, None)
                     if started_at is not None:
-                        self.settings.add_shift_history(int(user_id), int(started_at), int(started_at) + SHIFT_MAX_SECONDS)
-                        self.settings.set_shift_members(members)
+                        self.state.add_shift_history(int(user_id), int(started_at), int(started_at) + SHIFT_MAX_SECONDS)
+                        self.state.set_shift_members(members)
                 continue
             try:
                 await self.set_shift(guild, member, guild.me, False, auto=True)
@@ -1629,12 +1656,12 @@ class CosaNostraBot(commands.Bot):
             return
         now = int(datetime.now(timezone.utc).timestamp())
         async with self.shift_lock:
-            members = self.settings.get_shift_members()
+            members = self.state.get_shift_members()
             started_at = members.pop(str(member.id), None)
             if started_at is not None:
                 ended = min(now, int(started_at) + SHIFT_MAX_SECONDS)
-                self.settings.add_shift_history(member.id, int(started_at), ended)
-                self.settings.set_shift_members(members)
+                self.state.add_shift_history(member.id, int(started_at), ended)
+                self.state.set_shift_members(members)
         if started_at is not None:
             await self.sync_leaderboard_message(member.guild)
 
@@ -1645,8 +1672,8 @@ class CosaNostraBot(commands.Bot):
     ) -> list[discord.Embed]:
         now = int(datetime.now(timezone.utc).timestamp())
         window_start = 0 if dny is None else now - dny * 86400
-        history = self.settings.get_shift_history()
-        members = self.settings.get_shift_members()
+        history = self.state.get_shift_history()
+        members = self.state.get_shift_members()
 
         user_ids = {entry["user_id"] for entry in history} | {int(user_id) for user_id in members}
         rows: list[tuple[int, int, int]] = []
@@ -1726,7 +1753,7 @@ class CosaNostraBot(commands.Bot):
         embeds = self._build_leaderboard_embeds()
 
         async with self.leaderboard_lock:
-            state = self.settings.get_leaderboard_state()
+            state = self.state.get_leaderboard_state()
             message_id = state.get("message_id")
             if isinstance(message_id, int):
                 try:
@@ -1742,14 +1769,62 @@ class CosaNostraBot(commands.Bot):
             existing = await self._find_leaderboard_message(channel)
             if existing is not None:
                 await existing.edit(embeds=embeds)
-                self.settings.set_leaderboard_state(today_key, existing.id)
+                self.state.set_leaderboard_state(today_key, existing.id)
                 return
 
             try:
                 sent = await channel.send(embeds=embeds)
-                self.settings.set_leaderboard_state(today_key, sent.id)
+                self.state.set_leaderboard_state(today_key, sent.id)
             except discord.HTTPException as error:
                 log.warning("Odeslání leaderboardu selhalo: %s", error)
+
+    async def import_leaderboard_history(self, channel: discord.TextChannel) -> tuple[int, int]:
+        snapshots: dict[str, dict[int, tuple[int, int]]] = {}
+        async for message in channel.history(limit=200):
+            if message.author.id != self.user.id or not message.embeds:
+                continue
+            title = message.embeds[0].title or ""
+            date_match = LEADERBOARD_DATE_TITLE_PATTERN.match(title)
+            if title == LEADERBOARD_TOTAL_TITLE:
+                key = "celkem"
+            elif date_match is not None:
+                day, month, year = (int(part) for part in date_match.groups())
+                key = f"{year:04d}-{month:02d}-{day:02d}"
+            else:
+                continue
+            snapshot = snapshots.setdefault(key, {})
+            for embed in message.embeds:
+                for user_id, totals in _parse_leaderboard_rows(embed).items():
+                    prev_seconds, prev_count = snapshot.get(user_id, (0, 0))
+                    snapshot[user_id] = (max(prev_seconds, totals[0]), max(prev_count, totals[1]))
+
+        now = int(datetime.now(timezone.utc).timestamp())
+        history = self.state.get_shift_history()
+        existing_starts = {(entry["user_id"], entry["start"]) for entry in history}
+        added = 0
+        recovered_users: set[int] = set()
+        previous: dict[int, tuple[int, int]] = {}
+        for key in sorted(snapshots):
+            snapshot = snapshots[key]
+            if key == "celkem":
+                base = now
+            else:
+                year, month, day = (int(part) for part in key.split("-"))
+                base = int(datetime(year, month, day, 12, 0, tzinfo=timezone.utc).timestamp())
+            for user_id, totals in snapshot.items():
+                delta_seconds = totals[0] - previous.get(user_id, (0, 0))[0]
+                previous[user_id] = totals
+                if delta_seconds <= 0:
+                    continue
+                start = base - delta_seconds
+                if (user_id, start) in existing_starts:
+                    continue
+                history.append({"user_id": user_id, "start": start, "end": base})
+                existing_starts.add((user_id, start))
+                added += 1
+                recovered_users.add(user_id)
+        self.state.set_shift_history(history)
+        return added, len(recovered_users)
 
     @tasks.loop(minutes=2)
     async def leaderboard_updater(self) -> None:
@@ -1757,8 +1832,8 @@ class CosaNostraBot(commands.Bot):
         if guild is None:
             return
         today_key = datetime.now(_prague_tz()).strftime("%Y-%m-%d")
-        state = self.settings.get_leaderboard_state()
-        if state.get("date") != today_key or self.settings.get_shift_members():
+        state = self.state.get_leaderboard_state()
+        if state.get("date") != today_key or self.state.get_shift_members():
             await self.sync_leaderboard_message(guild)
 
     @leaderboard_updater.before_loop
@@ -1768,14 +1843,14 @@ class CosaNostraBot(commands.Bot):
     @tasks.loop(seconds=30)
     async def poll_checker(self) -> None:
         now = int(datetime.now(timezone.utc).timestamp())
-        for poll in self.settings.get_polls():
+        for poll in self.state.get_polls():
             if int(poll.get("ends_at", 0)) > now:
                 continue
             try:
                 await self._finish_poll(poll)
             except Exception:
                 log.exception("Vyhodnocení průzkumu %s selhalo", poll.get("message_id"))
-            self.settings.remove_poll(poll.get("message_id", 0))
+            self.state.remove_poll(poll.get("message_id", 0))
 
     @poll_checker.before_loop
     async def before_poll_checker(self) -> None:
@@ -2121,7 +2196,7 @@ class CosaNostraBot(commands.Bot):
                 return
 
             await interaction.response.send_modal(
-                PollModal(self.config, self.settings, target_channel, ping.value if ping else "none")
+                PollModal(self.config, self.state, target_channel, ping.value if ping else "none")
             )
 
         return poll_command
@@ -2457,7 +2532,7 @@ class CosaNostraBot(commands.Bot):
                 await interaction.response.send_message("Kanál pro oznámení mafie nebyl nalezen.", ephemeral=True)
                 return
 
-            was_active = self.settings.get_mafie_active()
+            was_active = self.state.get_mafie_active()
             is_on = stav.value == "on"
             embed = self._build_mafie_embed(interaction.guild, interaction.user, is_on)
 
@@ -2474,9 +2549,9 @@ class CosaNostraBot(commands.Bot):
                 )
                 return
 
-            self.settings.set_mafie_active(is_on)
+            self.state.set_mafie_active(is_on)
             if is_on:
-                self.settings.set_mafie_off_at(None)
+                self.state.set_mafie_off_at(None)
                 await interaction.response.send_message(
                     f"Oznámení bylo odesláno do {channel.mention}.",
                     ephemeral=True,
@@ -2485,7 +2560,7 @@ class CosaNostraBot(commands.Bot):
 
             now = int(datetime.now(timezone.utc).timestamp())
             if was_active:
-                self.settings.set_mafie_off_at(now)
+                self.state.set_mafie_off_at(now)
             ended_shifts = await self._end_all_shifts(interaction.guild, interaction.user)
             note = f"\nUkončeno směn: **{ended_shifts}**." if ended_shifts else ""
             await interaction.response.send_message(
@@ -2508,8 +2583,8 @@ class CosaNostraBot(commands.Bot):
                 return
 
             now = int(datetime.now(timezone.utc).timestamp())
-            members = self.settings.get_shift_members()
-            intervals = _shift_intervals(self.settings.get_shift_history(), members, target.id, now)
+            members = self.state.get_shift_members()
+            intervals = _shift_intervals(self.state.get_shift_history(), members, target.id, now)
             week_seconds, week_count = _window_stats(intervals, now - 7 * 86400)
             month_seconds, month_count = _window_stats(intervals, now - 30 * 86400)
             total_seconds, total_count = _window_stats(intervals, 0)
@@ -2588,6 +2663,32 @@ class CosaNostraBot(commands.Bot):
             await interaction.response.send_message(embeds=embeds, ephemeral=True)
 
         return leaderboard_command
+
+    def _create_import_command(self) -> app_commands.Command:
+        @app_commands.command(name="import_leaderboard", description="Obnoví historii směn ze starých leaderboard zpráv v kanálu")
+        @app_commands.default_permissions(administrator=True)
+        async def import_command(interaction: discord.Interaction) -> None:
+            if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+                await interaction.response.send_message("Příkaz lze použít pouze na serveru.", ephemeral=True)
+                return
+
+            if not interaction.user.guild_permissions.administrator:
+                await interaction.response.send_message("Tento příkaz smí použít pouze administrátor.", ephemeral=True)
+                return
+
+            channel = interaction.guild.get_channel(self.config.leaderboard_channel_id)
+            if not isinstance(channel, discord.TextChannel):
+                await interaction.response.send_message("Leaderboard kanál nebyl nalezen.", ephemeral=True)
+                return
+
+            await interaction.response.defer(ephemeral=True, thinking=True)
+            added, users = await self.import_leaderboard_history(channel)
+            await self.sync_leaderboard_message(interaction.guild)
+            await interaction.followup.send(
+                f"Obnoveno **{added}** směn pro **{users}** členů. Leaderboard byl aktualizován."
+            )
+
+        return import_command
 
     def _create_promotion_command(self) -> app_commands.Command:
         @app_commands.command(name="povyseni", description="Zapíše povýšení člena a upraví jeho role")
