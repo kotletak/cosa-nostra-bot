@@ -1489,6 +1489,12 @@ class CosaNostraBot(commands.Bot):
         except (discord.Forbidden, discord.HTTPException) as error:
             log.warning("DM se nepodařilo odeslat uživateli %s: %s", member.id, error)
 
+    async def _delete_command_message(self, ctx: commands.Context) -> None:
+        try:
+            await ctx.message.delete(delay=5)
+        except (discord.Forbidden, discord.HTTPException) as error:
+            log.warning("Smazání příkazu se nepodařilo: %s", error)
+
     def _shift_unlock_at(self, now: int) -> int | None:
         if self.settings.get_mafie_active():
             return None
@@ -2539,6 +2545,7 @@ class CosaNostraBot(commands.Bot):
 
             message = await self.set_shift(ctx.guild, ctx.author, ctx.author, True)
             await self._send_dm(ctx.author, message)
+            await self._delete_command_message(ctx)
 
         @shift_group.command(name="end", help="Ukončí směnu")
         async def shift_end(ctx: commands.Context, clen: discord.Member | None = None) -> None:
@@ -2557,6 +2564,7 @@ class CosaNostraBot(commands.Bot):
 
             message = await self.set_shift(ctx.guild, target, ctx.author, False)
             await self._send_dm(target, message)
+            await self._delete_command_message(ctx)
 
         return shift_group
 
