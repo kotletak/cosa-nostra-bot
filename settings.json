@@ -1,0 +1,13 @@
+{
+  "autorole_id": 1565827265957339316,
+  "welcome": {
+    "enabled": true,
+    "channel_id": 1564691311078932644,
+    "title": "Vítej v {server}!",
+    "message": "Ahoj {user}! Jsi člen č. {count}. Připojil ses {date}.",
+    "card_text": "VÍTEJ",
+    "card_subtext": "Člen č. {count}",
+    "card_color": "#9F1D2A",
+    "background_url": "https://media.discordapp.net/attachments/1559195795675418634/1575571442257625140/image.png?ex=6b164b00&is=6b14f980&hm=426a65ed539fbe4fd62d773a56307c8ce4279f90bad7892f030c6b14d717b6ef&format=webp&quality=lossless"
+  }
+}

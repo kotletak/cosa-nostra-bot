@@ -1,0 +1,16 @@
+{
+  "next_id": 9,
+  "records": [
+    {
+      "id": 7,
+      "type": "BAN",
+      "target_id": 1567939773711122474,
+      "target_name": "ajdam31",
+      "moderator_id": 1532442522880573441,
+      "moderator_name": "kotletakcz",
+      "reason": "neaktivita",
+      "duration": "permanentní",
+      "created_at": "29.11.2026 10:25 UTC"
+    }
+  ]
+}
