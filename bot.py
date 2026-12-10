@@ -1695,6 +1695,18 @@ class CosaNostraBot(commands.Bot):
             embeds.append(embed)
         return embeds
 
+    async def _find_leaderboard_message(self, channel: discord.TextChannel, daily_label: str) -> discord.Message | None:
+        title = f"🏆 Žebříček směn • {daily_label}"
+        try:
+            async for message in channel.history(limit=100):
+                if message.author.id != self.user.id or not message.embeds:
+                    continue
+                if message.embeds[0].title == title:
+                    return message
+        except discord.HTTPException as error:
+            log.warning("Hledání existujícího leaderboardu selhalo: %s", error)
+        return None
+
     async def sync_leaderboard_message(self, guild: discord.Guild | None = None) -> None:
         if guild is None:
             guild = self.get_guild(self.config.guild_id)
@@ -1722,6 +1734,12 @@ class CosaNostraBot(commands.Bot):
                 except discord.HTTPException as error:
                     log.warning("Aktualizace leaderboardu selhala: %s", error)
                     return
+
+            existing = await self._find_leaderboard_message(channel, daily_label)
+            if existing is not None:
+                await existing.edit(embeds=embeds)
+                self.settings.set_leaderboard_state(today_key, existing.id)
+                return
 
             try:
                 sent = await channel.send(embeds=embeds)
