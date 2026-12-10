@@ -2666,14 +2666,16 @@ class CosaNostraBot(commands.Bot):
 
     def _create_import_command(self) -> app_commands.Command:
         @app_commands.command(name="import_leaderboard", description="Obnoví historii směn ze starých leaderboard zpráv v kanálu")
-        @app_commands.default_permissions(administrator=True)
         async def import_command(interaction: discord.Interaction) -> None:
             if interaction.guild is None or not isinstance(interaction.user, discord.Member):
                 await interaction.response.send_message("Příkaz lze použít pouze na serveru.", ephemeral=True)
                 return
 
-            if not interaction.user.guild_permissions.administrator:
-                await interaction.response.send_message("Tento příkaz smí použít pouze administrátor.", ephemeral=True)
+            if not _can_create_panel(interaction.user):
+                await interaction.response.send_message(
+                    "Tento příkaz může použít pouze administrátor nebo oprávněná role.",
+                    ephemeral=True,
+                )
                 return
 
             channel = interaction.guild.get_channel(self.config.leaderboard_channel_id)
