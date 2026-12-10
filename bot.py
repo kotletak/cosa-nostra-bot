@@ -1780,7 +1780,7 @@ class CosaNostraBot(commands.Bot):
 
     async def import_leaderboard_history(self, channel: discord.TextChannel) -> tuple[int, int]:
         snapshots: dict[str, dict[int, tuple[int, int]]] = {}
-        async for message in channel.history(limit=200):
+        async for message in channel.history(limit=500):
             if message.author.id != self.user.id or not message.embeds:
                 continue
             title = message.embeds[0].title or ""
@@ -1824,7 +1824,7 @@ class CosaNostraBot(commands.Bot):
                 added += 1
                 recovered_users.add(user_id)
         self.state.set_shift_history(history)
-        return added, len(recovered_users)
+        return added, len(recovered_users), len(snapshots)
 
     @tasks.loop(minutes=2)
     async def leaderboard_updater(self) -> None:
@@ -2682,10 +2682,31 @@ class CosaNostraBot(commands.Bot):
                 return
 
             await interaction.response.defer(ephemeral=True, thinking=True)
-            added, users = await self.import_leaderboard_history(channel)
-            await self.sync_leaderboard_message(interaction.guild)
+            try:
+                added, users, found = await self.import_leaderboard_history(channel)
+            except Exception as error:
+                log.exception("Import leaderboardu selhal")
+                await interaction.followup.send(
+                    f"Import selhal ({type(error).__name__}). Zkontroluj, že bot má v leaderboard kanálu oprávnění "
+                    "**Zobrazit kanál** a **Číst historii zpráv**."
+                )
+                return
+
+            try:
+                await self.sync_leaderboard_message(interaction.guild)
+            except Exception:
+                log.exception("Aktualizace leaderboardu po importu selhala")
+
+            if found == 0:
+                await interaction.followup.send(
+                    "Nenašel jsem žádné staré leaderboard zprávy v kanálu. "
+                    "Pokud byly smazány, data z nich obnovit nejde."
+                )
+                return
+
             await interaction.followup.send(
-                f"Obnoveno **{added}** směn pro **{users}** členů. Leaderboard byl aktualizován."
+                f"Nalezeno **{found}** starých tabulek. Obnoveno **{added}** směn pro **{users}** členů. "
+                "Leaderboard byl aktualizován."
             )
 
         return import_command
