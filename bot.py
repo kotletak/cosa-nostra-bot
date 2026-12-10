@@ -1483,6 +1483,12 @@ class CosaNostraBot(commands.Bot):
         channel = guild.get_channel(self.config.shift_channel_id)
         return channel if isinstance(channel, discord.TextChannel) else None
 
+    async def _send_dm(self, member: discord.Member, text: str) -> None:
+        try:
+            await member.send(text)
+        except (discord.Forbidden, discord.HTTPException) as error:
+            log.warning("DM se nepodařilo odeslat uživateli %s: %s", member.id, error)
+
     def _shift_unlock_at(self, now: int) -> int | None:
         if self.settings.get_mafie_active():
             return None
@@ -2514,7 +2520,7 @@ class CosaNostraBot(commands.Bot):
                 return
 
             message = await self.set_shift(ctx.guild, ctx.author, ctx.author, True)
-            await ctx.send(message)
+            await self._send_dm(ctx.author, message)
 
         @shift_group.command(name="end", help="Ukončí směnu")
         async def shift_end(ctx: commands.Context, clen: discord.Member | None = None) -> None:
@@ -2532,7 +2538,7 @@ class CosaNostraBot(commands.Bot):
                 return
 
             message = await self.set_shift(ctx.guild, target, ctx.author, False)
-            await ctx.send(message)
+            await self._send_dm(target, message)
 
         return shift_group
 
