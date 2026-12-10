@@ -1701,13 +1701,12 @@ class CosaNostraBot(commands.Bot):
             embeds.append(embed)
         return embeds
 
-    async def _find_leaderboard_message(self, channel: discord.TextChannel, daily_label: str) -> discord.Message | None:
-        title = f"🏆 Žebříček směn • {daily_label}"
+    async def _find_leaderboard_message(self, channel: discord.TextChannel) -> discord.Message | None:
         try:
             async for message in channel.history(limit=100):
                 if message.author.id != self.user.id or not message.embeds:
                     continue
-                if message.embeds[0].title == title:
+                if isinstance(message.embeds[0].title, str) and message.embeds[0].title.startswith("🏆 Žebříček směn"):
                     return message
         except discord.HTTPException as error:
             log.warning("Hledání existujícího leaderboardu selhalo: %s", error)
@@ -1724,12 +1723,11 @@ class CosaNostraBot(commands.Bot):
 
         now_local = datetime.now(_prague_tz())
         today_key = now_local.strftime("%Y-%m-%d")
-        daily_label = now_local.strftime("%d.%m.%Y")
-        embeds = self._build_leaderboard_embeds(daily_label=daily_label)
+        embeds = self._build_leaderboard_embeds()
 
         async with self.leaderboard_lock:
             state = self.settings.get_leaderboard_state()
-            message_id = state.get("message_id") if state.get("date") == today_key else None
+            message_id = state.get("message_id")
             if isinstance(message_id, int):
                 try:
                     message = await channel.fetch_message(message_id)
@@ -1741,7 +1739,7 @@ class CosaNostraBot(commands.Bot):
                     log.warning("Aktualizace leaderboardu selhala: %s", error)
                     return
 
-            existing = await self._find_leaderboard_message(channel, daily_label)
+            existing = await self._find_leaderboard_message(channel)
             if existing is not None:
                 await existing.edit(embeds=embeds)
                 self.settings.set_leaderboard_state(today_key, existing.id)
@@ -1751,7 +1749,7 @@ class CosaNostraBot(commands.Bot):
                 sent = await channel.send(embeds=embeds)
                 self.settings.set_leaderboard_state(today_key, sent.id)
             except discord.HTTPException as error:
-                log.warning("Odeslání denního leaderboardu selhalo: %s", error)
+                log.warning("Odeslání leaderboardu selhalo: %s", error)
 
     @tasks.loop(minutes=2)
     async def leaderboard_updater(self) -> None:
