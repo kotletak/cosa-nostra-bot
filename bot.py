@@ -97,7 +97,6 @@ class MafiaConfig:
     ban_channel_id: int = DEFAULT_BAN_CHANNEL_ID
     mafie_channel_id: int = DEFAULT_MAFIE_CHANNEL_ID
     leaderboard_channel_id: int = DEFAULT_LEADERBOARD_CHANNEL_ID
-    shift_channel_id: int | None = None
     promotion_channel_id: int | None = None
     auto_ban_on_third_warn: bool = False
     panel_thumbnail_url: str | None = None
@@ -140,9 +139,6 @@ def load_config() -> MafiaConfig:
         int(leaderboard_channel_raw) if leaderboard_channel_raw.isdigit() else DEFAULT_LEADERBOARD_CHANNEL_ID
     )
 
-    shift_channel_raw = os.getenv("SHIFT_CHANNEL_ID", "").strip()
-    shift_channel_id = int(shift_channel_raw) if shift_channel_raw.isdigit() else None
-
     promotion_channel_raw = os.getenv("PROMOTION_CHANNEL_ID", "").strip()
     promotion_channel_id = int(promotion_channel_raw) if promotion_channel_raw.isdigit() else None
 
@@ -168,7 +164,6 @@ def load_config() -> MafiaConfig:
         ban_channel_id=ban_channel_id,
         mafie_channel_id=mafie_channel_id,
         leaderboard_channel_id=leaderboard_channel_id,
-        shift_channel_id=shift_channel_id,
         promotion_channel_id=promotion_channel_id,
         auto_ban_on_third_warn=auto_ban_on_third_warn,
         panel_thumbnail_url=panel_thumbnail_url,
@@ -1102,6 +1097,29 @@ class DivisionButton(ui.Button):
         await interaction.response.send_modal(ApplicationModal(self.division, self.config))
 
 
+class ShiftPanelView(ui.View):
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+
+    async def _toggle(self, interaction: discord.Interaction, turn_on: bool) -> None:
+        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message("Směnu lze spravovat pouze na serveru.", ephemeral=True)
+            return
+        bot = interaction.client
+        if not isinstance(bot, CosaNostraBot):
+            return
+        message = await bot.set_shift(interaction.guild, interaction.user, interaction.user, turn_on)
+        await interaction.response.send_message(message, ephemeral=True)
+
+    @ui.button(label="Zahájit směnu", emoji="🟢", style=discord.ButtonStyle.success, custom_id="cn_shift_start")
+    async def start_button(self, interaction: discord.Interaction, button: ui.Button) -> None:
+        await self._toggle(interaction, True)
+
+    @ui.button(label="Ukončit směnu", emoji="🔴", style=discord.ButtonStyle.danger, custom_id="cn_shift_end")
+    async def end_button(self, interaction: discord.Interaction, button: ui.Button) -> None:
+        await self._toggle(interaction, False)
+
+
 class CosaNostraPanelView(ui.View):
     def __init__(self, divisions: tuple[DivisionSpec, ...], config: MafiaConfig) -> None:
         super().__init__(timeout=None)
@@ -1446,6 +1464,7 @@ class CosaNostraBot(commands.Bot):
 
     async def setup_hook(self) -> None:
         self.add_view(CosaNostraPanelView(self.divisions, self.config))
+        self.add_view(ShiftPanelView())
         self.add_view(TicketDecisionView(self.config))
         self.add_check(self._check_guild)
         self.add_command(self._create_shift_command())
@@ -1463,6 +1482,7 @@ class CosaNostraBot(commands.Bot):
         self.tree.add_command(self._create_announcement_command(), guild=guild_obj)
         self.tree.add_command(self._create_poll_command(), guild=guild_obj)
         self.tree.add_command(self._create_leaderboard_command(), guild=guild_obj)
+        self.tree.add_command(self._create_shiftpanel_command(), guild=guild_obj)
         self.tree.add_command(self._create_import_command(), guild=guild_obj)
         self.tree.add_command(self._create_clear_command(), guild=guild_obj)
         self.tree.add_command(self._create_welcome_command(), guild=guild_obj)
@@ -1504,12 +1524,6 @@ class CosaNostraBot(commands.Bot):
         log.exception("Chyba při provádění příkazu %s", ctx.command, exc_info=original)
         await ctx.send("Při provádění příkazu došlo k chybě.")
 
-    def _shift_log_channel(self, guild: discord.Guild) -> discord.TextChannel | None:
-        if not self.config.shift_channel_id:
-            return None
-        channel = guild.get_channel(self.config.shift_channel_id)
-        return channel if isinstance(channel, discord.TextChannel) else None
-
     async def _send_dm(self, member: discord.Member, text: str) -> None:
         try:
             await member.send(text)
@@ -1535,7 +1549,6 @@ class CosaNostraBot(commands.Bot):
         self,
         guild: discord.Guild,
         target: discord.Member,
-        performer: discord.Member,
         turn_on: bool,
         auto: bool = False,
     ) -> str:
@@ -1566,63 +1579,28 @@ class CosaNostraBot(commands.Bot):
             self.state.set_shift_members(members)
 
         if ended is None:
-            log_text = f"🟢 {target.mention} zahájil směnu • <t:{started}:T>"
             reply_text = f"🟢 {target.mention} zahájil směnu (<t:{started}:T>)."
-            color = 0x16A34A
         else:
             duration = _format_duration(ended - started)
-            if auto:
-                log_text = f"⏰ {target.mention} — automaticky ukončeno po {SHIFT_MAX_SECONDS // 3600} h • **{duration}**"
-            else:
-                log_text = f"🔴 {target.mention} ukončil směnu • **{duration}** (<t:{started}:t> → <t:{ended}:t>)"
             reply_text = f"🔴 {target.mention} ukončil směnu (**{duration}**)."
-            color = 0xDC2626
-
-        log_channel = self._shift_log_channel(guild)
-        if log_channel is not None:
-            embed = discord.Embed(description=log_text, color=color, timestamp=discord.utils.utcnow())
-            if performer.id != target.id and not auto:
-                embed.set_footer(text=f"Provedl: {performer.display_name}")
-            try:
-                await log_channel.send(embed=embed)
-            except discord.HTTPException as error:
-                log.warning("Zprávu o směně se nepodařilo odeslat do logu: %s", error)
 
         await self.sync_leaderboard_message(guild)
         return reply_text
 
-    async def _end_all_shifts(self, guild: discord.Guild, moderator: discord.Member) -> int:
+    async def _end_all_shifts(self, guild: discord.Guild) -> int:
         now = int(datetime.now(timezone.utc).timestamp())
-        ended_entries: list[tuple[int, int]] = []
+        ended_count = 0
         async with self.shift_lock:
             members = self.state.get_shift_members()
+            ended_count = len(members)
             for user_id, started in members.items():
                 ended = min(now, int(started) + SHIFT_MAX_SECONDS)
-                uid = int(user_id)
-                self.state.add_shift_history(uid, int(started), ended)
-                ended_entries.append((uid, ended - int(started)))
+                self.state.add_shift_history(int(user_id), int(started), ended)
             if members:
                 self.state.set_shift_members({})
 
-        if ended_entries:
-            log_channel = self._shift_log_channel(guild)
-            if log_channel is not None:
-                lines = [f"<@{uid}> — **{_format_duration(dur)}**" for uid, dur in ended_entries]
-                for chunk in _chunk_lines(lines, limit=3800):
-                    embed = discord.Embed(
-                        title="🔴 Směny automaticky ukončeny • Mafie vypnuta",
-                        description=chunk,
-                        color=0xDC2626,
-                        timestamp=discord.utils.utcnow(),
-                    )
-                    embed.set_footer(text=f"Provedl: {moderator.display_name} • Ukončeno: {len(ended_entries)}")
-                    try:
-                        await log_channel.send(embed=embed)
-                    except discord.HTTPException as error:
-                        log.warning("Souhrn ukončených směn se nepodařilo odeslat: %s", error)
-
         await self.sync_leaderboard_message(guild)
-        return len(ended_entries)
+        return ended_count
 
     @tasks.loop(minutes=5)
     async def shift_watchdog(self) -> None:
@@ -1643,7 +1621,7 @@ class CosaNostraBot(commands.Bot):
                         self.state.set_shift_members(members)
                 continue
             try:
-                await self.set_shift(guild, member, guild.me, False, auto=True)
+                await self.set_shift(guild, member, False, auto=True)
             except Exception:
                 log.exception("Automatické ukončení směny %s selhalo", user_id)
 
@@ -2561,7 +2539,7 @@ class CosaNostraBot(commands.Bot):
             now = int(datetime.now(timezone.utc).timestamp())
             if was_active:
                 self.state.set_mafie_off_at(now)
-            ended_shifts = await self._end_all_shifts(interaction.guild, interaction.user)
+            ended_shifts = await self._end_all_shifts(interaction.guild)
             note = f"\nUkončeno směn: **{ended_shifts}**." if ended_shifts else ""
             await interaction.response.send_message(
                 f"Oznámení bylo odesláno do {channel.mention}.{note}",
@@ -2603,7 +2581,7 @@ class CosaNostraBot(commands.Bot):
             embed.add_field(name="7 dní", value=f"{_format_duration(week_seconds)} ({week_count})", inline=True)
             embed.add_field(name="30 dní", value=f"{_format_duration(month_seconds)} ({month_count})", inline=True)
             embed.add_field(name="Celkem", value=f"{_format_duration(total_seconds)} ({total_count})", inline=True)
-            embed.set_footer(text="Použij !shift start / !shift end")
+            embed.set_footer(text="Směnu si zapneš tlačítky na panelu směn (/shiftpanel)")
             await ctx.send(embed=embed)
 
         @shift_group.command(name="start", help="Zahájí směnu")
@@ -2616,7 +2594,7 @@ class CosaNostraBot(commands.Bot):
                 await ctx.send("Botovi nelze nastavit směnu.")
                 return
 
-            message = await self.set_shift(ctx.guild, ctx.author, ctx.author, True)
+            message = await self.set_shift(ctx.guild, ctx.author, True)
             await self._send_dm(ctx.author, message)
             await self._delete_command_message(ctx)
 
@@ -2635,11 +2613,63 @@ class CosaNostraBot(commands.Bot):
                 await ctx.send("Botovi nelze nastavit směnu.")
                 return
 
-            message = await self.set_shift(ctx.guild, target, ctx.author, False)
+            message = await self.set_shift(ctx.guild, target, False)
             await self._send_dm(target, message)
             await self._delete_command_message(ctx)
 
         return shift_group
+
+    def _create_shiftpanel_command(self) -> app_commands.Command:
+        @app_commands.command(name="shiftpanel", description="Odešle panel s tlačítky pro zapínání a vypínání směny")
+        @app_commands.describe(kanal="Kanál, kam se panel pošle (nevyplněno: tady)")
+        async def shiftpanel_command(
+            interaction: discord.Interaction,
+            kanal: discord.TextChannel | None = None,
+        ) -> None:
+            if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+                await interaction.response.send_message("Příkaz lze použít pouze na serveru.", ephemeral=True)
+                return
+
+            if not _can_create_panel(interaction.user):
+                await interaction.response.send_message(
+                    "Tento příkaz může použít pouze administrátor nebo oprávněná role.",
+                    ephemeral=True,
+                )
+                return
+
+            target_channel = kanal or interaction.channel
+            if not isinstance(target_channel, discord.TextChannel):
+                await interaction.response.send_message("Panel lze odeslat pouze do textového kanálu.", ephemeral=True)
+                return
+
+            embed = discord.Embed(
+                title="🕒 Směny",
+                description=(
+                    "Zapni si směnu tlačítkem 🟢 **Zahájit směnu** a po skončení ji vypni tlačítkem 🔴 **Ukončit směnu**.\n"
+                    "Odpověď uvidíš jen ty — do kanálu se nic nepíše."
+                ),
+                color=SHIFT_COLOR,
+            )
+            embed.set_footer(text=self.config.footer_text)
+
+            try:
+                await target_channel.send(embed=embed, view=ShiftPanelView())
+            except discord.Forbidden:
+                await interaction.response.send_message(
+                    f"Bot nemá v {target_channel.mention} potřebná oprávnění.",
+                    ephemeral=True,
+                )
+                return
+            except discord.HTTPException:
+                await interaction.response.send_message("Panel se nepodařilo odeslat.", ephemeral=True)
+                return
+
+            await interaction.response.send_message(
+                f"Panel směn byl odeslán do {target_channel.mention}.",
+                ephemeral=True,
+            )
+
+        return shiftpanel_command
 
     def _create_leaderboard_command(self) -> app_commands.Command:
         @app_commands.command(name="leaderboard", description="Zobrazí žebříček odpracovaných hodin všech členů")
@@ -2666,14 +2696,16 @@ class CosaNostraBot(commands.Bot):
 
     def _create_import_command(self) -> app_commands.Command:
         @app_commands.command(name="import_leaderboard", description="Obnoví historii směn ze starých leaderboard zpráv v kanálu")
-        @app_commands.default_permissions(administrator=True)
         async def import_command(interaction: discord.Interaction) -> None:
             if interaction.guild is None or not isinstance(interaction.user, discord.Member):
                 await interaction.response.send_message("Příkaz lze použít pouze na serveru.", ephemeral=True)
                 return
 
-            if not interaction.user.guild_permissions.administrator:
-                await interaction.response.send_message("Tento příkaz smí použít pouze administrátor.", ephemeral=True)
+            if not _can_create_panel(interaction.user):
+                await interaction.response.send_message(
+                    "Tento příkaz může použít pouze administrátor nebo oprávněná role.",
+                    ephemeral=True,
+                )
                 return
 
             channel = interaction.guild.get_channel(self.config.leaderboard_channel_id)
